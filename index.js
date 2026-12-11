@@ -200,9 +200,14 @@ client.once('clientReady', async () => {
   const rest = new REST({ version: '10' }).setToken(TOKEN);
 
   try {
-    if (GUILD_ID) {
-      await rest.put(Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID), { body: commands });
-      console.log(`Commandes slash enregistrées sur le serveur ${GUILD_ID}.`);
+if (GUILD_ID) {
+  // Supprimer les anciennes commandes globales
+  await rest.put(Routes.applicationCommands(CLIENT_ID), { body: [] });
+
+  // Enregistrer les nouvelles commandes sur le serveur
+  await rest.put(Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID), { body: commands });
+
+  console.log(`Nouvelles commandes enregistrées sur le serveur ${GUILD_ID}.`);
     } else {
       await rest.put(Routes.applicationCommands(CLIENT_ID), { body: commands });
       console.log('Commandes slash globales enregistrées.');
