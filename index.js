@@ -42,6 +42,7 @@ function saveConfig() {
 function guildConfig(guildId) {
   config.guilds[guildId] ??= {
     organizations: [],
+    organizationRoles: {},
     grades: [],
     members: {},
     logChannelId: null
@@ -49,6 +50,7 @@ function guildConfig(guildId) {
 
   const cfg = config.guilds[guildId];
   if (!Array.isArray(cfg.organizations)) cfg.organizations = [];
+  if (!cfg.organizationRoles || typeof cfg.organizationRoles !== 'object' || Array.isArray(cfg.organizationRoles)) cfg.organizationRoles = {};
   if (!Array.isArray(cfg.grades)) cfg.grades = [];
   if (!cfg.members || typeof cfg.members !== 'object') cfg.members = {};
   if (!Object.prototype.hasOwnProperty.call(cfg, 'logChannelId')) cfg.logChannelId = null;
@@ -84,6 +86,11 @@ function findOrganization(cfg, name) {
 
 function findGrade(cfg, name) {
   return cfg.grades.find(x => normalizeName(x.name) === normalizeName(name));
+}
+
+function getOrganizationRole(guild, cfg, organization) {
+  const roleId = cfg.organizationRoles[normalizeName(organization)];
+  return roleId ? guild.roles.cache.get(roleId) || null : null;
 }
 
 function isAdmin(interaction) {
@@ -146,6 +153,25 @@ async function applyGradeRole(member, cfg, grade) {
   await member.roles.add(role);
 }
 
+async function applyOrganizationRole(member, cfg, organization) {
+  const role = getOrganizationRole(member.guild, cfg, organization);
+  if (!role) return null; // Une organisation peut ne pas encore avoir de rôle associé.
+  await member.roles.add(role);
+  return role;
+}
+
+async function updateOrganizationRole(member, cfg, oldOrganization, newOrganization) {
+  const oldRoleId = cfg.organizationRoles[normalizeName(oldOrganization)];
+  const newRole = getOrganizationRole(member.guild, cfg, newOrganization);
+
+  // Ajouter le nouveau rôle avant de retirer l'ancien pour éviter de laisser le membre sans rôle en cas d'erreur.
+  if (newRole) await member.roles.add(newRole);
+
+  if (oldRoleId && oldRoleId !== newRole?.id && member.roles.cache.has(oldRoleId)) {
+    await member.roles.remove(oldRoleId);
+  }
+}
+
 const commands = [
   new SlashCommandBuilder()
     .setName('recruter')
@@ -189,6 +215,9 @@ const commands = [
     .addSubcommand(s => s.setName('grade-retirer').setDescription('Retirer un grade de la configuration')
       .addStringOption(o => o.setName('nom').setDescription('Nom du grade').setRequired(true).setAutocomplete(true)))
     .addSubcommand(s => s.setName('grades').setDescription('Afficher les grades et leurs rôles Discord'))
+    .addSubcommand(s => s.setName('organisation-role').setDescription('Associer un rôle Discord à une organisation')
+      .addStringOption(o => o.setName('organisation').setDescription('Organisation concernée').setRequired(true).setAutocomplete(true))
+      .addRoleOption(o => o.setName('role').setDescription('Rôle Discord de l’organisation').setRequired(true)))
 ].map(command => command.toJSON());
 
 const client = new Client({
@@ -200,14 +229,11 @@ client.once('clientReady', async () => {
   const rest = new REST({ version: '10' }).setToken(TOKEN);
 
   try {
-if (GUILD_ID) {
-  // Supprimer les anciennes commandes globales
-  await rest.put(Routes.applicationCommands(CLIENT_ID), { body: [] });
-
-  // Enregistrer les nouvelles commandes sur le serveur
-  await rest.put(Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID), { body: commands });
-
-  console.log(`Nouvelles commandes enregistrées sur le serveur ${GUILD_ID}.`);
+    if (GUILD_ID) {
+      // Supprimer les anciennes commandes globales puis enregistrer la version serveur.
+      await rest.put(Routes.applicationCommands(CLIENT_ID), { body: [] });
+      await rest.put(Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID), { body: commands });
+      console.log(`Nouvelles commandes enregistrées sur le serveur ${GUILD_ID}.`);
     } else {
       await rest.put(Routes.applicationCommands(CLIENT_ID), { body: commands });
       console.log('Commandes slash globales enregistrées.');
@@ -283,6 +309,7 @@ client.on('interactionCreate', async interaction => {
           return interaction.reply({ content: `⛔ Impossible de retirer **${organization}** : ${membersInOrg.length} membre(s) y sont encore rattachés.`, ephemeral: true });
         }
         cfg.organizations = cfg.organizations.filter(x => normalizeName(x) !== normalizeName(organization));
+        delete cfg.organizationRoles[normalizeName(organization)];
         saveConfig();
         await interaction.reply({ content: `✅ L’organisation **${organization}** a été retirée.`, ephemeral: true });
         await logAction(guild, `➖ Organisation retirée : **${organization}** par ${interaction.user}.`);
@@ -290,7 +317,12 @@ client.on('interactionCreate', async interaction => {
       }
 
       if (sub === 'liste') {
-        const names = cfg.organizations.length ? cfg.organizations.map(name => `• ${name}`).join('\n') : 'Aucune organisation configurée.';
+        const names = cfg.organizations.length
+          ? cfg.organizations.map(name => {
+              const role = getOrganizationRole(guild, cfg, name);
+              return `• ${name}${role ? ` — ${role}` : ' — aucun rôle associé'}`;
+            }).join('\n')
+          : 'Aucune organisation configurée.';
         await interaction.reply({ content: `**Organisations configurées :**\n${names}`, ephemeral: true });
         return;
       }
@@ -315,6 +347,9 @@ client.on('interactionCreate', async interaction => {
         const roleUsed = cfg.grades.find(g => g.roleId === role.id && normalizeName(g.name) !== normalizeName(name));
         if (roleUsed) {
           return interaction.reply({ content: `⛔ Le rôle ${role} est déjà associé au grade **${roleUsed.name}**.`, ephemeral: true });
+        }
+        if (role.position >= botMember.roles.highest.position) {
+          return interaction.reply({ content: '⛔ Le rôle du bot doit être placé au-dessus du rôle de grade dans la hiérarchie Discord.', ephemeral: true });
         }
 
         const existing = findGrade(cfg, name);
@@ -359,6 +394,37 @@ client.on('interactionCreate', async interaction => {
         });
         return;
       }
+
+      if (sub === 'organisation-role') {
+        const organizationInput = interaction.options.getString('organisation');
+        const organization = findOrganization(cfg, organizationInput);
+        const role = interaction.options.getRole('role');
+
+        if (!organization) {
+          return interaction.reply({ content: '⛔ Cette organisation n’est pas configurée. Ajoute-la d’abord avec `/configurer ajouter`.', ephemeral: true });
+        }
+        if (role.id === guild.id) {
+          return interaction.reply({ content: '⛔ Le rôle @everyone ne peut pas être associé à une organisation.', ephemeral: true });
+        }
+        if (role.position >= botMember.roles.highest.position) {
+          return interaction.reply({ content: '⛔ Le rôle du bot doit être placé au-dessus du rôle de l’organisation dans la hiérarchie Discord.', ephemeral: true });
+        }
+        const roleUsed = Object.entries(cfg.organizationRoles).find(([orgKey, roleId]) =>
+          roleId === role.id && orgKey !== normalizeName(organization)
+        );
+        if (roleUsed) {
+          return interaction.reply({ content: `⛔ Le rôle ${role} est déjà associé à une autre organisation.`, ephemeral: true });
+        }
+
+        cfg.organizationRoles[normalizeName(organization)] = role.id;
+        saveConfig();
+        await interaction.reply({
+          content: `✅ Le rôle ${role} est maintenant associé à **${organization}**.\n\n⚠️ Cette association s’applique uniquement aux prochains recrutements et aux futurs transferts vers cette organisation. Les membres déjà recrutés ne sont pas modifiés.`,
+          ephemeral: true
+        });
+        await logAction(guild, `🏷️ Rôle d’organisation ${role} associé à **${organization}** par ${interaction.user}.`);
+        return;
+      }
     }
 
     if (interaction.commandName === 'recruter') {
@@ -378,15 +444,17 @@ client.on('interactionCreate', async interaction => {
         return interaction.reply({ content: `⛔ ${user} appartient déjà à **${current.organization}** au grade **${current.grade}**. Il doit être retiré ou transféré par un administrateur avant un nouveau recrutement.`, ephemeral: true });
       }
       if (!botMember.permissions.has(PermissionFlagsBits.ManageRoles)) {
-        return deny(interaction, '⛔ Le bot doit avoir la permission **Gérer les rôles** pour attribuer les grades.');
+        return deny(interaction, '⛔ Le bot doit avoir la permission **Gérer les rôles** pour attribuer les rôles.');
       }
 
       const member = await guild.members.fetch(user.id);
       await applyGradeRole(member, cfg, grade);
+      const organizationRole = await applyOrganizationRole(member, cfg, organization);
       cfg.members[user.id] = { organization, grade: grade.name, joinedAt: new Date().toISOString() };
       saveConfig();
 
-      await interaction.reply({ content: `✅ ${user} a été recruté chez **${organization}** au grade **${grade.name}**. Le rôle ${guild.roles.cache.get(grade.roleId)} lui a été attribué.`, ephemeral: true });
+      const roleInfo = organizationRole ? `Les rôles ${organizationRole} et ${guild.roles.cache.get(grade.roleId)} lui ont été attribués.` : `Le rôle de grade ${guild.roles.cache.get(grade.roleId)} lui a été attribué. Aucun rôle d’organisation n’est associé pour le moment.`;
+      await interaction.reply({ content: `✅ ${user} a été recruté chez **${organization}** au grade **${grade.name}**. ${roleInfo}`, ephemeral: true });
       await logAction(guild, `🧑‍💼 ${user} recruté chez **${organization}** — **${grade.name}** par ${interaction.user}.`);
       return;
     }
@@ -421,10 +489,14 @@ client.on('interactionCreate', async interaction => {
       }
 
       const member = await guild.members.fetch(user.id);
+      if (!botMember.permissions.has(PermissionFlagsBits.ManageRoles) && (gradeInput || normalizeName(newOrganization) !== normalizeName(record.organization))) {
+        return deny(interaction, '⛔ Le bot doit avoir la permission **Gérer les rôles** pour modifier les rôles.');
+      }
+
+      if (normalizeName(newOrganization) !== normalizeName(record.organization)) {
+        await updateOrganizationRole(member, cfg, record.organization, newOrganization);
+      }
       if (gradeInput) {
-        if (!botMember.permissions.has(PermissionFlagsBits.ManageRoles)) {
-          return deny(interaction, '⛔ Le bot doit avoir la permission **Gérer les rôles** pour modifier les grades.');
-        }
         await applyGradeRole(member, cfg, newGrade);
       }
 
@@ -458,11 +530,15 @@ client.on('interactionCreate', async interaction => {
         const role = guild.roles.cache.get(grade.roleId);
         if (role && member.roles.cache.has(role.id)) await member.roles.remove(role);
       }
+      const organizationRole = getOrganizationRole(guild, cfg, record.organization);
+      if (organizationRole && member.roles.cache.has(organizationRole.id)) {
+        await member.roles.remove(organizationRole);
+      }
 
       delete cfg.members[user.id];
       saveConfig();
 
-      await interaction.reply({ content: `✅ ${user} a été retiré de l’organisation **${record.organization}**.`, ephemeral: true });
+      await interaction.reply({ content: `✅ ${user} a été retiré de l’organisation **${record.organization}**. Ses rôles d’organisation et de grade configurés ont été retirés.`, ephemeral: true });
       await logAction(guild, `🗑️ ${user} retiré de **${record.organization}** par ${interaction.user}.`);
       return;
     }
